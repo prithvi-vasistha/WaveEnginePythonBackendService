@@ -30,7 +30,7 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 class AiConfig(BaseModel):
-    provider: Literal["claude", "openai", "gemini", "mistral"]
+    provider: Literal["claude", "openai", "gemini", "google", "mistral"]
     model: str = Field(..., description="Model identifier, e.g. gpt-4o, claude-3-5-sonnet-20241022")
     api_key: str = Field(..., description="Provider API key")
 
@@ -100,7 +100,7 @@ def _build_llm(ai_config: AiConfig):
     elif provider == "claude":
         from langchain_anthropic import ChatAnthropic
         llm = ChatAnthropic(model=model, api_key=key, temperature=0.7)
-    elif provider == "gemini":
+    elif provider in ("gemini", "google"):
         from langchain_google_genai import ChatGoogleGenerativeAI
         llm = ChatGoogleGenerativeAI(model=model, google_api_key=key, temperature=0.7)
     elif provider == "mistral":
