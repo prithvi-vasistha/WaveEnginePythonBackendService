@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+
+# Virtual environments
+../../ai-voiceover/
+.venv/
+venv/
+env/
+
+# The cloned Kokoro source repo — not needed inside the container.
+../KokoroModel/
+
+# Generated audio test output
+*.wav
+
+# Dev / IDE
+.DS_Store
+.env
+.vscode/
+.idea/
+
+# Git
+.git/
+.gitignore

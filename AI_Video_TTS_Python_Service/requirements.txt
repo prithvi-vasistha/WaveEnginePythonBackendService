@@ -1,0 +1,17 @@
+# Core TTS stack (Apple Silicon / MLX)
+mlx-audio>=0.4.2
+mlx>=0.31.0
+
+# Kokoro G2P
+misaki[en]>=0.9.4
+
+# Audio I/O
+soundfile>=0.13.0
+numpy>=2.0.0
+
+# gRPC
+grpcio>=1.80.0
+grpcio-tools>=1.80.0
+
+# HuggingFace model downloads
+huggingface-hub>=1.10.0

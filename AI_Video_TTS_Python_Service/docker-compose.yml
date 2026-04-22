@@ -1,0 +1,26 @@
+services:
+  tts:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: kokoro-tts:latest
+    ports:
+      - "8000:8000"
+    volumes:
+      - hf-cache:/cache
+    environment:
+      HF_HOME: /cache/huggingface
+      TRANSFORMERS_CACHE: /cache/huggingface
+      PYTHONUNBUFFERED: "1"
+      TTS_DEFAULT_VOICE: "af_heart"
+      TTS_DEFAULT_LANG: "a"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+volumes:
+  hf-cache:

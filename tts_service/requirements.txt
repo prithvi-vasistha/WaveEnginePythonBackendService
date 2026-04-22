@@ -1,0 +1,9 @@
+# torch is installed separately in the Dockerfile (CPU-only wheel URL).
+# All remaining runtime dependencies:
+
+kokoro>=0.9.4
+misaki[en]>=0.9.4
+soundfile>=0.13.0
+numpy>=2.0.0
+fastapi>=0.115.0
+uvicorn>=0.30.0

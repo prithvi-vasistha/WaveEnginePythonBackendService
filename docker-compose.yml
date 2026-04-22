@@ -1,0 +1,48 @@
+services:
+
+  tts:
+    build:
+      context: ./tts_service
+      dockerfile: Dockerfile
+      args:
+        VERSION: ${TTS_VERSION:-dev}
+    image: kokoro-tts:${TTS_VERSION:-dev}
+    ports:
+      - "8000:8000"
+    volumes:
+      - hf-cache:/cache
+    environment:
+      HF_HOME: /cache/huggingface
+      TRANSFORMERS_CACHE: /cache/huggingface
+      PYTHONUNBUFFERED: "1"
+      TTS_DEFAULT_VOICE: "af_heart"
+      TTS_DEFAULT_LANG: "a"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  script:
+    build:
+      context: ./script_service
+      dockerfile: Dockerfile
+      args:
+        VERSION: ${SCRIPT_VERSION:-dev}
+    image: narration-script:${SCRIPT_VERSION:-dev}
+    ports:
+      - "8001:8001"
+    environment:
+      PYTHONUNBUFFERED: "1"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8001/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  hf-cache:
