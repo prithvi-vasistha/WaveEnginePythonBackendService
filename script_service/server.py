@@ -5,6 +5,11 @@ POST /generate-script
     Body (JSON): project metadata + ai_config (provider/model/api_key) + narrative_goals
     Response: structured JSON narration script with segments and assembly instructions
 
+POST /rewrite-shorter
+    Body (JSON): original_script + target_duration_seconds + ai_config + keywords[]
+    Response: { rewritten_script, word_count, max_word_count }
+    Rewrites an oversized script to fit under (target_duration * 2.5) words.
+
 GET /health  →  {"status": "ok"}
 """
 
@@ -84,6 +89,19 @@ class NarrationScript(BaseModel):
     assembly_instructions: AssemblyInstructions
 
 
+class RewriteShorterRequest(BaseModel):
+    original_script: str = Field(..., description="The oversized script to rewrite")
+    target_duration_seconds: float = Field(..., gt=0, description="Target duration in seconds")
+    ai_config: AiConfig
+    keywords: list[str] = Field(default_factory=list, description="Keywords to preserve")
+
+
+class RewrittenScript(BaseModel):
+    rewritten_script: str = Field(..., description="The rewritten script under the word count limit")
+    word_count: int = Field(..., description="Actual word count of the rewritten script")
+    max_word_count: int = Field(..., description="The word count limit that was enforced")
+
+
 # ---------------------------------------------------------------------------
 # LLM factory
 # ---------------------------------------------------------------------------
@@ -110,6 +128,30 @@ def _build_llm(ai_config: AiConfig):
         raise ValueError(f"Unknown provider: {provider}")
 
     return llm.with_structured_output(NarrationScript)
+
+
+def _build_rewrite_llm(ai_config: AiConfig):
+    """Same LLM routing, but structured output targets RewrittenScript — not NarrationScript."""
+    provider = ai_config.provider
+    model = ai_config.model
+    key = ai_config.api_key
+
+    if provider == "openai":
+        from langchain_openai import ChatOpenAI
+        llm = ChatOpenAI(model=model, api_key=key, temperature=0.3)
+    elif provider == "claude":
+        from langchain_anthropic import ChatAnthropic
+        llm = ChatAnthropic(model=model, api_key=key, temperature=0.3)
+    elif provider in ("gemini", "google"):
+        from langchain_google_genai import ChatGoogleGenerativeAI
+        llm = ChatGoogleGenerativeAI(model=model, google_api_key=key, temperature=0.3)
+    elif provider == "mistral":
+        from langchain_mistralai import ChatMistralAI
+        llm = ChatMistralAI(model=model, api_key=key, temperature=0.3)
+    else:
+        raise ValueError(f"Unknown provider: {provider}")
+
+    return llm.with_structured_output(RewrittenScript)
 
 
 # ---------------------------------------------------------------------------
@@ -210,6 +252,89 @@ def generate_script(req: GenerateScriptRequest):
     log.info(
         "GenerateScript done | segments=%d  wall=%.2fs",
         len(result.segments), elapsed,
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Rewrite-shorter prompt + endpoint
+# ---------------------------------------------------------------------------
+
+_REWRITE_SYSTEM_PROMPT = """\
+You are a professional script editor specializing in concise corporate narration.
+Your only job is to rewrite a given script so it is shorter and fits strictly under a word count limit.
+
+Rules:
+- The rewritten script MUST be strictly under the max_word_count limit. This is non-negotiable.
+- Preserve the core business meaning and any listed keywords.
+- Do NOT add new information. Only remove, compress, or rephrase.
+- Write in the same professional tone as the original.
+- Return the exact word count of your rewritten script.
+"""
+
+_REWRITE_HUMAN_PROMPT = """\
+Target duration: {target_duration_seconds}s
+Maximum word count: {max_word_count} words  (= {target_duration_seconds}s × 2.5 words/sec)
+Keywords to preserve: {keywords}
+
+Original script ({original_word_count} words — too long):
+{original_script}
+
+Rewrite it now, strictly under {max_word_count} words.
+"""
+
+_REWRITE_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", _REWRITE_SYSTEM_PROMPT),
+    ("human", _REWRITE_HUMAN_PROMPT),
+])
+
+
+@app.post("/rewrite-shorter", response_model=RewrittenScript)
+def rewrite_shorter(req: RewriteShorterRequest):
+    max_word_count = int(req.target_duration_seconds * 2.5)
+    original_word_count = len(req.original_script.split())
+
+    log.info(
+        "RewriteShorter | provider=%s  original_words=%d  max_words=%d  target=%.1fs",
+        req.ai_config.provider, original_word_count, max_word_count, req.target_duration_seconds,
+    )
+
+    if original_word_count <= max_word_count:
+        # Already fits — return as-is without calling the LLM
+        log.info("RewriteShorter | script already fits, skipping LLM call.")
+        return RewrittenScript(
+            rewritten_script=req.original_script,
+            word_count=original_word_count,
+            max_word_count=max_word_count,
+        )
+
+    try:
+        llm = _build_rewrite_llm(req.ai_config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        log.exception("Failed to initialise LLM: %s", exc)
+        raise HTTPException(status_code=500, detail=f"LLM init failed: {exc}")
+
+    chain = _REWRITE_PROMPT | llm
+
+    t0 = time.perf_counter()
+    try:
+        result: RewrittenScript = chain.invoke({
+            "target_duration_seconds": req.target_duration_seconds,
+            "max_word_count": max_word_count,
+            "keywords": ", ".join(req.keywords) if req.keywords else "none specified",
+            "original_word_count": original_word_count,
+            "original_script": req.original_script,
+        })
+    except Exception as exc:
+        log.exception("LLM rewrite call failed: %s", exc)
+        raise HTTPException(status_code=502, detail=f"LLM call failed: {exc}")
+
+    elapsed = time.perf_counter() - t0
+    log.info(
+        "RewriteShorter done | words: %d → %d (limit %d)  wall=%.2fs",
+        original_word_count, result.word_count, max_word_count, elapsed,
     )
     return result
 

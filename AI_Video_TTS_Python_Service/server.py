@@ -152,6 +152,9 @@ Rules:
 - Assign a short slug-style id to each segment (e.g. "seg_01", "seg_02").
 - generated_at must be an ISO-8601 UTC timestamp.
 - project_id must be a UUID v4 string.
+- CRITICAL: You must calculate the word count for the script based on a strict 2.5 words-per-second limit.
+- Formula: target_duration * 2.5 = MAXIMUM allowed words for the segment.
+- Example: If target_duration is 5.0 seconds, the script MUST be under 12 words. Do not exceed this limit under any circumstances.
 """
 
 _HUMAN_PROMPT = """\
