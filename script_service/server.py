@@ -8,6 +8,12 @@ POST /generate-script
 POST /rewrite-shorter
     Body (JSON): original_script + target_duration_seconds + ai_config + keywords[]
     Response: { rewritten_script, word_count, max_word_count }
+    CASE A: audio was too long — shrinks the script to fit under the target word count.
+
+POST /rewrite-longer
+    Body (JSON): original_script + target_duration_seconds + ai_config + keywords[]
+    Response: { rewritten_script, word_count, max_word_count }
+    CASE B: audio was too short — expands the script to meet the minimum word count.
     Rewrites an oversized script to fit under (target_duration * 2.5) words.
 
 GET /health  →  {"status": "ok"}
@@ -91,6 +97,13 @@ class NarrationScript(BaseModel):
 
 class RewriteShorterRequest(BaseModel):
     original_script: str = Field(..., description="The oversized script to rewrite")
+    target_duration_seconds: float = Field(..., gt=0, description="Target duration in seconds")
+    ai_config: AiConfig
+    keywords: list[str] = Field(default_factory=list, description="Keywords to preserve")
+
+
+class RewriteLongerRequest(BaseModel):
+    original_script: str = Field(..., description="The undersized script to expand")
     target_duration_seconds: float = Field(..., gt=0, description="Target duration in seconds")
     ai_config: AiConfig
     keywords: list[str] = Field(default_factory=list, description="Keywords to preserve")
@@ -335,6 +348,90 @@ def rewrite_shorter(req: RewriteShorterRequest):
     log.info(
         "RewriteShorter done | words: %d → %d (limit %d)  wall=%.2fs",
         original_word_count, result.word_count, max_word_count, elapsed,
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Rewrite-longer prompt + endpoint  (CASE B: audio too short)
+# ---------------------------------------------------------------------------
+
+_REWRITE_LONGER_SYSTEM_PROMPT = """\
+You are a professional script editor specializing in natural corporate narration.
+Your only job is to expand a given script so it is longer and meets a minimum word count.
+
+Rules:
+- The rewritten script MUST meet or exceed the min_word_count. This is non-negotiable.
+- Add words that feel natural and conversational — no padding, filler phrases, or repetition.
+- Preserve the core business meaning and all listed keywords.
+- Expand by adding context, light elaboration, or smooth transitions.
+- Write in the same professional tone as the original.
+- Return the exact word count of your rewritten script.
+"""
+
+_REWRITE_LONGER_HUMAN_PROMPT = """\
+Target duration: {target_duration_seconds}s
+Minimum word count: {min_word_count} words  (= {target_duration_seconds}s × 2.5 words/sec)
+Keywords to preserve: {keywords}
+
+Original script ({original_word_count} words — too short):
+{original_script}
+
+Expand it now so it naturally meets at least {min_word_count} words.
+"""
+
+_REWRITE_LONGER_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", _REWRITE_LONGER_SYSTEM_PROMPT),
+    ("human", _REWRITE_LONGER_HUMAN_PROMPT),
+])
+
+
+@app.post("/rewrite-longer", response_model=RewrittenScript)
+def rewrite_longer(req: RewriteLongerRequest):
+    min_word_count = int(req.target_duration_seconds * 2.5)
+    original_word_count = len(req.original_script.split())
+
+    log.info(
+        "RewriteLonger | provider=%s  original_words=%d  min_words=%d  target=%.1fs",
+        req.ai_config.provider, original_word_count, min_word_count, req.target_duration_seconds,
+    )
+
+    if original_word_count >= min_word_count:
+        # Already long enough — return as-is without calling the LLM
+        log.info("RewriteLonger | script already meets minimum word count, skipping LLM call.")
+        return RewrittenScript(
+            rewritten_script=req.original_script,
+            word_count=original_word_count,
+            max_word_count=min_word_count,
+        )
+
+    try:
+        llm = _build_rewrite_llm(req.ai_config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        log.exception("Failed to initialise LLM: %s", exc)
+        raise HTTPException(status_code=500, detail=f"LLM init failed: {exc}")
+
+    chain = _REWRITE_LONGER_PROMPT | llm
+
+    t0 = time.perf_counter()
+    try:
+        result: RewrittenScript = chain.invoke({
+            "target_duration_seconds": req.target_duration_seconds,
+            "min_word_count": min_word_count,
+            "keywords": ", ".join(req.keywords) if req.keywords else "none specified",
+            "original_word_count": original_word_count,
+            "original_script": req.original_script,
+        })
+    except Exception as exc:
+        log.exception("LLM rewrite-longer call failed: %s", exc)
+        raise HTTPException(status_code=502, detail=f"LLM call failed: {exc}")
+
+    elapsed = time.perf_counter() - t0
+    log.info(
+        "RewriteLonger done | words: %d → %d (target min %d)  wall=%.2fs",
+        original_word_count, result.word_count, min_word_count, elapsed,
     )
     return result
 
