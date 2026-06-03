@@ -115,9 +115,61 @@ class RewrittenScript(BaseModel):
     max_word_count: int = Field(..., description="The word count limit that was enforced")
 
 
+class RefineScriptRequest(BaseModel):
+    original_script: str = Field(..., description="The current segment script to revise")
+    user_instruction: str = Field(..., description="The user's editing instruction")
+    target_duration_seconds: float = Field(..., gt=0, description="Target duration in seconds")
+    ai_config: AiConfig
+    keywords: list[str] = Field(default_factory=list, description="Keywords to preserve")
+
+
 # ---------------------------------------------------------------------------
 # LLM factory
 # ---------------------------------------------------------------------------
+
+def _build_gemini_runnable(model_name: str, api_key: str, schema, temperature: float):
+    """
+    Direct Google Gemini integration using the google-genai SDK.
+    Returns a LangChain RunnableLambda that accepts a ChatPromptValue and
+    returns a parsed Pydantic instance of `schema`.
+    """
+    from google import genai as google_genai
+    from google.genai import types as google_types
+    from langchain_core.runnables import RunnableLambda
+    from langchain_core.messages import SystemMessage, HumanMessage
+
+    client = google_genai.Client(api_key=api_key)
+
+    def _invoke(prompt_value):
+        system_parts: list[str] = []
+        human_parts: list[str] = []
+
+        for msg in prompt_value.messages:
+            if isinstance(msg, SystemMessage):
+                system_parts.append(msg.content)
+            elif isinstance(msg, HumanMessage):
+                human_parts.append(msg.content)
+
+        system_text = "\n\n".join(system_parts) if system_parts else None
+        human_text  = "\n\n".join(human_parts)
+
+        config = google_types.GenerateContentConfig(
+            system_instruction=system_text,
+            temperature=temperature,
+            response_mime_type="application/json",
+            response_schema=schema,
+        )
+
+        response = client.models.generate_content(
+            model=model_name,
+            contents=human_text,
+            config=config,
+        )
+
+        return schema.model_validate_json(response.text)
+
+    return RunnableLambda(_invoke)
+
 
 def _build_llm(ai_config: AiConfig):
     """Return the appropriate LangChain chat model with structured output."""
@@ -128,19 +180,19 @@ def _build_llm(ai_config: AiConfig):
     if provider == "openai":
         from langchain_openai import ChatOpenAI
         llm = ChatOpenAI(model=model, api_key=key, temperature=0.7)
+        return llm.with_structured_output(NarrationScript)
     elif provider == "claude":
         from langchain_anthropic import ChatAnthropic
         llm = ChatAnthropic(model=model, api_key=key, temperature=0.7)
+        return llm.with_structured_output(NarrationScript)
     elif provider in ("gemini", "google"):
-        from langchain_google_genai import ChatGoogleGenerativeAI
-        llm = ChatGoogleGenerativeAI(model=model, google_api_key=key, temperature=0.7)
+        return _build_gemini_runnable(model, key, NarrationScript, temperature=0.7)
     elif provider == "mistral":
         from langchain_mistralai import ChatMistralAI
         llm = ChatMistralAI(model=model, api_key=key, temperature=0.7)
+        return llm.with_structured_output(NarrationScript)
     else:
         raise ValueError(f"Unknown provider: {provider}")
-
-    return llm.with_structured_output(NarrationScript)
 
 
 def _build_rewrite_llm(ai_config: AiConfig):
@@ -152,19 +204,19 @@ def _build_rewrite_llm(ai_config: AiConfig):
     if provider == "openai":
         from langchain_openai import ChatOpenAI
         llm = ChatOpenAI(model=model, api_key=key, temperature=0.3)
+        return llm.with_structured_output(RewrittenScript)
     elif provider == "claude":
         from langchain_anthropic import ChatAnthropic
         llm = ChatAnthropic(model=model, api_key=key, temperature=0.3)
+        return llm.with_structured_output(RewrittenScript)
     elif provider in ("gemini", "google"):
-        from langchain_google_genai import ChatGoogleGenerativeAI
-        llm = ChatGoogleGenerativeAI(model=model, google_api_key=key, temperature=0.3)
+        return _build_gemini_runnable(model, key, RewrittenScript, temperature=0.3)
     elif provider == "mistral":
         from langchain_mistralai import ChatMistralAI
         llm = ChatMistralAI(model=model, api_key=key, temperature=0.3)
+        return llm.with_structured_output(RewrittenScript)
     else:
         raise ValueError(f"Unknown provider: {provider}")
-
-    return llm.with_structured_output(RewrittenScript)
 
 
 # ---------------------------------------------------------------------------
@@ -432,6 +484,88 @@ def rewrite_longer(req: RewriteLongerRequest):
     log.info(
         "RewriteLonger done | words: %d → %d (target min %d)  wall=%.2fs",
         original_word_count, result.word_count, min_word_count, elapsed,
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Refine-segment prompt + endpoint
+# ---------------------------------------------------------------------------
+
+_REFINE_SYSTEM_PROMPT = """\
+You are an expert script editor. Your job is to revise a single narration segment
+according to the user's specific instruction while strictly maintaining the timing constraints.
+
+Rules:
+- Follow the user's instruction faithfully — this is the primary directive.
+- The revised script MUST fit within the approximate word count range for the target duration.
+  Target word count: {min_words}–{max_words} words  (≈ duration × 2.0–2.5 words/sec)
+- Preserve the professional narration tone and any listed keywords.
+- Do NOT add unrelated content or change the fundamental message unless instructed.
+- Return the exact word count of your revised script.
+"""
+
+_REFINE_HUMAN_PROMPT = """\
+Target duration: {target_duration_seconds}s
+Approximate word count range: {min_words}–{max_words} words
+Keywords to preserve: {keywords}
+
+User instruction:
+{user_instruction}
+
+Original script ({original_word_count} words):
+{original_script}
+
+Revise the script now according to the instruction.
+"""
+
+_REFINE_PROMPT = ChatPromptTemplate.from_messages([
+    ("system", _REFINE_SYSTEM_PROMPT),
+    ("human", _REFINE_HUMAN_PROMPT),
+])
+
+
+@app.post("/refine-segment", response_model=RewrittenScript)
+def refine_segment(req: RefineScriptRequest):
+    min_words = int(req.target_duration_seconds * 2.0)
+    max_words = int(req.target_duration_seconds * 2.5)
+    original_word_count = len(req.original_script.split())
+
+    log.info(
+        "RefineSegment | provider=%s  instruction='%.60s'  target=%.1fs  words=%d→%d-%d",
+        req.ai_config.provider, req.user_instruction,
+        req.target_duration_seconds, original_word_count, min_words, max_words,
+    )
+
+    try:
+        llm = _build_rewrite_llm(req.ai_config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        log.exception("Failed to initialise LLM: %s", exc)
+        raise HTTPException(status_code=500, detail=f"LLM init failed: {exc}")
+
+    chain = _REFINE_PROMPT | llm
+
+    t0 = time.perf_counter()
+    try:
+        result: RewrittenScript = chain.invoke({
+            "target_duration_seconds": req.target_duration_seconds,
+            "min_words": min_words,
+            "max_words": max_words,
+            "keywords": ", ".join(req.keywords) if req.keywords else "none specified",
+            "user_instruction": req.user_instruction,
+            "original_word_count": original_word_count,
+            "original_script": req.original_script,
+        })
+    except Exception as exc:
+        log.exception("LLM refine call failed: %s", exc)
+        raise HTTPException(status_code=502, detail=f"LLM call failed: {exc}")
+
+    elapsed = time.perf_counter() - t0
+    log.info(
+        "RefineSegment done | words: %d → %d (range %d–%d)  wall=%.2fs",
+        original_word_count, result.word_count, min_words, max_words, elapsed,
     )
     return result
 
